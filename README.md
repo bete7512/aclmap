@@ -17,7 +17,6 @@ flowchart LR
     acl --> rep["Report<br/>what could not be carried"]
 ```
 
-> **Status: early.** The code is written and tested, so far on a local Linux file system only: not yet against a live NFSv4 or SMB server, a Windows host or a real bucket. There is no release, and the API can still change.
 
 ## Quick start
 
