@@ -1,40 +1,78 @@
 # aclmap
 
-Carry ACLs between file systems that use different permission models, in pure Go.
+Carry file permissions between file systems that keep them in different ways. A pure Go library.
 
-> **Status: design stage.** There is no library code in this repository yet. What exists is the design: this page, the [architecture](docs/architecture.md) and the [translation rules](docs/translation.md). All of it is open for review, and the API shown below is a sketch.
+You copy a tree from a filer to a cluster file system, from a Windows share to NFS, or into a bucket and back. The data arrives. The permissions often do not: every system keeps its ACLs in a format of its own, and the usual copy tools do not translate between them.
+
+`aclmap` is a library for programs that move data. It translates the permissions and leaves the copying to you:
+
+- **Every direction** between POSIX ACLs, NFSv4 ACLs and Windows (SMB) security descriptors, and through the metadata of an object store.
+- **Never wider.** Nobody gets more access than the source gave them. Where the destination cannot say what the source said, the result is stricter, or the call fails.
+- **Every loss reported**, entry by entry, so that a migration can say exactly what changed.
 
 ```mermaid
-flowchart TB
-    subgraph src["Source"]
-        direction TB
-        s1["POSIX ACL<br/>ext4, XFS, NFSv3"]
-        s2["NFSv4 ACL<br/>NFSv4 servers, ZFS"]
-        s3["Security descriptor<br/>Windows, SMB shares"]
-        s4["Recorded ACL<br/>object stores"]
-    end
-
-    subgraph lib["aclmap, inside your mover"]
-        direction LR
-        dec["decode"] --> canon["canonical<br/>form"] --> tr["translate for<br/>the destination"] --> enc["encode"]
-        ids["identity<br/>mapping"] --> tr
-        tr --> rep["loss<br/>report"]
-    end
-
-    subgraph dst["Destination"]
-        direction TB
-        d1["POSIX ACL"]
-        d2["NFSv4 ACL"]
-        d3["Security descriptor"]
-        d4["Object metadata"]
-    end
-
-    src --> lib --> dst
+flowchart LR
+    src["Source file<br/>its ACL, as that system keeps it"] --> acl(["aclmap"])
+    acl --> dst["Destination file<br/>an ACL this system understands"]
+    acl --> rep["Report<br/>what could not be carried"]
 ```
 
-## The problem
+> **Status: early.** The code is written and tested, so far on a local Linux file system only: not yet against a live NFSv4 or SMB server, a Windows host or a real bucket. There is no release, and the API can still change.
 
-Take one rule: alice owns a file and may write it; bob, the file's group and the audit group may read it. Three systems store that rule in three ways:
+## Quick start
+
+```sh
+go get github.com/bete7512/aclmap
+```
+
+Say once what each end keeps. After that every file takes one call, by path:
+
+```go
+plan, err := linuxfs.NewPlan(aclmap.Config{
+	From:     aclmap.NFSv4, // the source: an NFSv4 mount of a filer
+	To:       aclmap.POSIX, // the destination: a local file system
+	Resolver: ids,          // who is who on both sides, see "Identities"
+})
+if err != nil {
+	return err
+}
+
+// Your program has copied the data. This carries the permissions.
+res, err := plan.Copy(ctx, "/mnt/filer/report.txt", "/srv/data/report.txt")
+if err != nil {
+	return err // nothing wider was written: the copy keeps what it had
+}
+fmt.Println(res.Level)  // how much of the source the copy keeps
+fmt.Println(res.Report) // who lost what
+```
+
+`Copy` carries the ACL, the mode, the owner and the group. It moves no data, and it opens neither file for reading or writing. Create the copy for its owner alone (mode 0600) and call `Copy` when its data is there: if the permissions cannot be carried, the copy stays that private.
+
+### What comes back
+
+Take a file with this ACL on the filer. Its copy gets the one on the right:
+
+```text
+On the filer (NFSv4)              On the copy (POSIX)
+
+A::OWNER@:rwatTcCy                user::rw-
+D:g:qa@example.com:wa             group::r--
+A:g:eng@example.com:rwatcy        group:2001:r--     (eng)
+A::EVERYONE@:rtcy                 group:2002:r--     (qa)
+                                  mask::r--
+                                  other::r--
+
+res.Level    conservative
+res.Report   stricter bits-narrowed entry=3 who=group:eng@example.com rights=wa
+```
+
+The filer says: `qa` may not write, `eng` may. Someone in both groups may not, because the deny comes first. A POSIX ACL has no deny entries and cannot say that. If `eng` kept its write bit, a member of both groups could write, which the filer forbade. So `eng` loses write on the copy, and the report names the entry, the group and the rights.
+
+What happens next is yours to decide: accept the result, or set `Policy.Require` so that such a file fails and is listed instead. The report is data as well as text: `Report.Losses` has one item per loss.
+
+## Why it is needed
+
+One rule, "alice may write, bob and two groups may read", kept by three systems:
 
 ```text
 POSIX ACL (getfacl)        NFSv4 ACL (nfs4_getfacl)           Windows DACL (icacls)
@@ -47,271 +85,193 @@ mask::r--                  A::EVERYONE@:tcy
 other::---
 ```
 
-The notation is the small difference. The models also decide a request differently:
+The spelling is the small difference. The models also decide a request differently:
 
-| | POSIX ACL | NFSv4 ACL and Windows security descriptor |
+| | POSIX ACL | NFSv4 ACL and Windows descriptor |
 | --- | --- | --- |
-| Rights | 3: read, write, execute | 14 in common: read, write, append, delete, read ACL, write ACL, take ownership and more |
+| Rights | 3: read, write, execute | 14 in common: append, delete, change permissions and more |
 | Entries | allow only | allow and deny, in an order that matters |
-| Deciding a request | the first class that matches decides: owner, named user, groups, other. Several rights asked together must all come from one group entry | entries are read in order, and rights add up across every entry that matches |
-| Mask | one entry caps named users and all groups | none |
-| Inheritance | one default ACL per directory, copied whole | flags on each entry: files only, directories only, this level only |
-| Who | uid and gid | NFSv4: `name@domain` strings and `OWNER@`, `GROUP@`, `EVERYONE@`. Windows: SIDs |
+| A request is decided by | one entry: owner, named user, one of the groups, or other | every matching entry, in order, adding up |
+| Inheritance | one default ACL per directory | flags on each entry |
+| People are | uids and gids | NFSv4: `name@domain`. Windows: SIDs |
 
-A copy between two systems of the same kind keeps its ACLs: `rsync -A` does it for POSIX ACLs, and `robocopy /copy:DATSOU` does it for Windows security descriptors. A copy between two different kinds does not. Move a tree from an NFSv4 filer to a local Linux file system, from Linux to an SMB share, from a Windows share to an NFSv4 filer, or into an object store and back, and the tools in use today drop the ACL, replace it with a default, or keep it as an opaque blob that only the original system understands. [Their own documentation says so](#why-this-does-not-exist-yet).
+A copy between two systems of the same kind keeps its ACLs: `rsync -A` does it for POSIX, `robocopy` for Windows. Between two kinds, the tools examined for this project (as of December 2026) drop the ACL, replace it with a default, or keep it as a blob only the first system can read. In their own words:
 
-## What aclmap does
+| Tool | What its documentation says |
+| --- | --- |
+| rsync | "The source and destination systems must have compatible ACL entries for this option to work properly." ([rsync(1)](https://github.com/RsyncProject/rsync/blob/master/rsync.1.md)) |
+| GNU cp (gnulib) | "that won't address ACLs conversion (i.e. posix <-> nfs4) but we can't do it anyway" ([qcopy-acl.c](https://github.com/coreutils/gnulib/blob/master/lib/qcopy-acl.c)) |
+| AWS DataSync, SMB to NFS or S3 | "Windows-based metadata (such as ACLs) is not preserved." ([metadata handling](https://docs.aws.amazon.com/datasync/latest/userguide/metadata-copied.html)) |
 
-`aclmap` is a library for programs that move data. It is not a mover itself: your program keeps its own tree walk, file handles, object-store client and concurrency. `aclmap` does three jobs for it:
+There are [more of these](docs/guide.md#why-this-does-not-exist-yet) in the guide.
 
-- **Reads and writes** the ACL of each endpoint at the lowest cost the protocol allows.
-- **Translates** between permission models under a stated guarantee.
-- **Reports** every loss, before the copy and after it.
+## Which system to name
 
-### An ACL that does not fit
+`From` and `To` take the same values. Nothing is guessed: the first time a plan meets a file system, it checks that the file system has the kind of ACL you named, and fails with a plain error if not.
 
-An NFSv4 ACL on the source:
+| Your storage | Name |
+| --- | --- |
+| A local Linux file system (ext4, XFS, Btrfs), or an NFSv3 mount | `aclmap.POSIX` |
+| An NFSv4 mount of a server that keeps NFSv4 ACLs (NetApp ONTAP, Dell OneFS, ZFS) | `aclmap.NFSv4` |
+| The same, through the `dacl` attribute of NFSv4.1 | `aclmap.NFSv41` |
+| An NFSv4 mount of a Linux NFS server, which keeps POSIX ACLs underneath | `aclmap.LinuxNFSServer` |
+| An SMB mount, or NTFS and ReFS on Windows | `aclmap.SMB` |
+| A bucket | `aclmap.AnySystem` |
 
-```text
-A::OWNER@:rwatTcCy              the owner may read and write
-D:g:qa@example.com:wa           members of qa may not write
-A:g:eng@example.com:rwatcy      members of eng may read and write
-A::EVERYONE@:rtcy               everyone may read
-```
+One thing cannot be checked for you: the two kinds of NFSv4 server look the same from a client and need different translations. Name the wrong one and the result can be wider than the source ([why](docs/guide.md#why-probe-stops-at-nfsv4)).
 
-Someone in both groups cannot write, because the deny entry comes first. A POSIX ACL has no deny entries and cannot say "eng may write, unless also in qa". There are two ways out. Keeping the write permission of eng lets a member of both groups write, which the source forbade. Dropping it takes write away from the other members of eng. `aclmap` does the second by default, and says so:
+## More ways in
 
-```text
-user::rw-
-group::r--
-group:eng:r--
-group:qa:r--
-mask::r--
-other::r--
-
-level     conservative: nobody gains access
-stricter  entry 3, group eng: write and append not granted.
-          A POSIX ACL cannot say "unless also a member of qa".
-```
-
-The caller decides what happens next: accept the result, require a higher level so that this file fails instead, or keep the original beside the translated ACL so that the trip back is lossless. A dry run gives the same report for a whole tree, one line per distinct ACL, before any data moves.
-
-The POSIX ACL above is what the Linux NFS server's own mapping gives for this input. The report format is a sketch.
-
-## Architecture
-
-The full design is in [docs/architecture.md](docs/architecture.md). In short:
-
-```mermaid
-flowchart TB
-    mover["Your mover<br/>tree walk, file handles, data copy, object-store client, concurrency"]
-
-    subgraph endpoints["Endpoints: read and write raw ACL bytes"]
-        direction TB
-        linuxfs["linuxfs<br/>local, NFS and cifs mounts"]
-        winfs["winfs<br/>Windows handles"]
-        smbacl["smbacl<br/>direct SMB"]
-        objmeta["objmeta<br/>object metadata"]
-    end
-
-    subgraph core["aclmap: translate"]
-        direction TB
-        cache["cache<br/>one entry per distinct ACL"]
-        translator["translator<br/>policy and destination profile"]
-        report["loss report"]
-    end
-
-    subgraph codecs["Codecs: bytes to values and back"]
-        direction TB
-        posixacl["posixacl"]
-        nfs4acl["nfs4acl"]
-        ntsd["ntsd"]
-    end
-
-    idmap["idmap<br/>SID, uid and gid, NFSv4 name"]
-
-    mover -- "Get, Set" --> endpoints
-    mover -- "Translate" --> core
-    endpoints -- "Source, Result" --> core
-    core --> codecs
-    core --> idmap
-```
-
-- **Endpoints** read and write raw ACL bytes on a file descriptor or handle the mover already has open. On Linux every ACL is an extended attribute, read and written with plain system calls. No helper program is started.
-- **Codecs** turn the three wire formats into values and back. Each is a leaf package that imports only the standard library and can be used by itself.
-- **The translator** converts for a destination profile, which records what that particular server keeps, under a policy the caller sets. It returns the bytes to write, the mode, the level reached and the report.
-- **Identity mapping** is a separate, pluggable step between SIDs, uids and gids, and NFSv4 names.
-- **The cache** is what keeps the cost flat. A translation is computed once per distinct ACL, on the expectation that the files of a tree share a few. The dry run counts the distinct ACLs of a tree, so that expectation is checked before the copy.
-
-What happens for one file, on the mover's own worker:
-
-```mermaid
-sequenceDiagram
-    participant M as Mover worker
-    participant S as Source endpoint
-    participant T as Translator
-    participant C as Cache
-    participant D as Destination endpoint
-
-    M->>S: Get(fd)
-    S-->>M: raw ACL bytes
-    M->>T: Translate(source)
-    T->>C: look up the raw bytes
-    alt seen before
-        C-->>T: cached result
-    else new ACL
-        T->>T: decode, map identities, translate, encode
-        T->>C: store result and report
-    end
-    T-->>M: bytes to write, mode, level, report
-    M->>D: Set(fd, result)
-```
-
-A sketch of the same thing in code. None of this exists yet.
+**A whole tree.** The [examples](examples) package has working code to copy from, run by its tests on real files:
 
 ```go
-src, _ := linuxfs.Probe(srcRootFD) // once per mount
-dst, _ := linuxfs.Probe(dstRootFD)
-tr, _ := aclmap.New(dst.Profile(), aclmap.WithResolver(resolver))
-
-// Per file, on the mover's own worker, with the mover's own descriptors.
-s, err := src.Get(inFD, buf, isDir)
-s.Mode, s.UID, s.GID = st.Mode, st.Uid, st.Gid
-
-r, err := tr.Translate(ctx, s) // cached per distinct ACL
-
-// The mover copies the data, sets owner and mode (r.Mode), then:
-if !r.Trivial {
-	err = dst.Set(outFD, r)
-}
-// r.Level says which level was reached. r.Report lists every loss.
+// The data is copied already; this gives every file and directory its permissions.
+tally, refused, err := examples.CopyPermissions(ctx, plan, "/mnt/filer/project", "/srv/data/project")
+fmt.Println(tally.Counts()) // how many came out at each level, how many failed and why
 ```
 
-| Package | Job |
-| --- | --- |
-| `aclmap` | canonical form, translator, policy, loss report, cache |
-| `posixacl`, `nfs4acl`, `ntsd` | codecs for the three formats, each usable by itself |
-| `idmap` | mapping principals between SIDs, uids and gids, and NFSv4 names |
-| `linuxfs`, `winfs`, `smbacl` | endpoints: Linux mounts, Windows handles, direct SMB |
-| `objmeta` | recording an ACL in object metadata and reading it back |
+`examples.CopyTree` copies the data as well.
 
-## What "preserved" means
+**Read in one place, apply in another.** `Copy` is two steps, for a program that does something in between or runs on two machines:
 
-Once the two ends use different models, "preserve the ACL" has no single meaning. `aclmap` names three levels, reports which one each translation reached, and lets the caller demand a minimum.
+```go
+src, err := plan.Read("/mnt/filer/a.txt")           // the ACL as it is kept, with mode, owner and group
+res, err := plan.Apply(ctx, "/srv/data/a.txt", src) // translate, then write
+```
 
-| Level | Meaning |
-| --- | --- |
-| Lossless | The source ACL can be given back unchanged when the data returns to its own model. |
-| Equivalent | For every user and every right both models can express, the destination decides exactly as the source did. |
-| Conservative | Nobody gets more access than at the source. Where the destination cannot express something, the result is stricter, and each narrowing is listed. |
+**Through a bucket.** An object store has no ACLs of this kind, but it has metadata. On upload the ACL is recorded as it is, with the name of the system it came from. On download that record is translated for whatever file system the object lands on:
 
-The default guarantee is the conservative one: **a translated ACL never grants access that the source did not grant.** A deny entry is never dropped silently, and an identity that cannot be mapped never silently becomes `nobody`.
+```go
+opts := &objmeta.Options{Dialect: objmeta.S3} // or objmeta.GCS, objmeta.AzureBlob
 
-A separate opt-in mode reproduces what the destination's own server would compute (the Linux NFS server, Samba), including the cases where those servers widen access. Its report marks every such case.
+// Upload: a plan to a bucket only reads.
+up, err := linuxfs.NewPlan(aclmap.Config{From: aclmap.NFSv4, To: aclmap.AnySystem})
+src, err := up.Read("/mnt/filer/a.txt")
+md := map[string]string{} // send it along with PutObject
+_, err = objmeta.Encode(md, &src, opts)
 
-### What each pair of models can reach
+// Download: a plan from a bucket only applies.
+down, err := linuxfs.NewPlan(aclmap.Config{From: aclmap.AnySystem, To: aclmap.POSIX, Resolver: ids})
+rec, err := objmeta.Decode(md, opts) // md as GetObject returned it
+src, err = rec.Source(nil)
+res, err := down.Apply(ctx, "/srv/data/a.txt", src)
+```
 
-Rows are the source, columns the destination. Each cell is the best the two models allow, before identity mapping and before the limits of a particular server. The rules behind each cell are in [docs/translation.md](docs/translation.md).
+`objmeta` only builds and parses the map; your own S3, GCS or Azure client sends it. The guide covers [large ACLs, changed objects and how far to trust a bucket](docs/guide.md#through-a-bucket).
 
-| From \ To | POSIX ACL | NFSv4 ACL | Windows descriptor | Object store |
-| --- | --- | --- | --- | --- |
-| **POSIX ACL** | Lossless | Equivalent, with one exception | Equivalent, with the same exception | Lossless as a record |
-| **NFSv4 ACL** | Conservative | Lossless | Equivalent | Lossless as a record |
-| **Windows descriptor** | Conservative | Equivalent | Lossless | Lossless as a record |
-| **Object store** | What was recorded | What was recorded | What was recorded | Carried as it is |
+**ACLs your program reads itself.** On Windows, or with an SMB or NFS client library, there is no mount to read from. The translator takes bytes and returns bytes, and does no I/O:
 
-- **The exception.** A user who is in several of the ACL's groups and asks for several rights at once. POSIX judges the request by one group; NFSv4 and Windows add the groups together.
-- **Into POSIX.** Rights beyond read, write and execute, the order of deny entries, and inheritance that applies to files only or to directories only do not fit in a POSIX ACL. The original can be kept beside the translated ACL as a side copy, which makes the return trip lossless.
-- **Between NFSv4 and Windows.** The two models share their permission bits, entry types and inheritance flags, so translation is mostly re-encoding. The losses are in principals: `OWNER@` and `GROUP@` have no exact Windows equivalent.
-- **Object stores.** "As a record" means the ACL is stored in object metadata and restored when the data returns to a file system. Nothing enforces it while it sits in the bucket.
-- **Servers decide what they keep.** The Linux kernel NFS server stores POSIX ACLs underneath, so writing an NFSv4 ACL to it is really the NFSv4-to-POSIX case. Samba keeps a descriptor verbatim only when a module such as `vfs_acl_xattr` is loaded; on a plain share it reduces the descriptor to a POSIX ACL. `aclmap` therefore translates for a destination profile, not for a model in the abstract.
+```go
+tr, err := aclmap.New(aclmap.Config{From: aclmap.SMB, To: aclmap.NFSv4, Resolver: ids})
+res, err := tr.Translate(ctx, aclmap.Source{ACL: descriptor}) // res.ACL goes out with SETATTR
+```
+
+A program that already has its files open can also take the steps on file descriptors: [step by step](docs/guide.md#step-by-step-on-open-files).
 
 ## Identities
 
-An ACL that is translated correctly but names the wrong principals is wrong. Mapping between SIDs, uids and gids, and NFSv4 names is a separate, pluggable step: static tables, algorithmic rules such as Samba's `idmap_rid`, or a live resolver. [sidmap](https://github.com/bete7512/sidmap) is one such resolver, used through an adapter module so that importing `aclmap` does not pull it in.
+An ACL names people, and every system names them its own way: uids and gids, NFSv4 names such as `alice@example.com`, Windows SIDs. `aclmap` never guesses who is who. It asks a `Resolver` that you give it, once per distinct ACL.
 
-When an identity cannot be mapped, the raw value is kept wherever the destination can store it. Otherwise the default is strict: an unmapped owner fails the object unless a fallback was configured, an unmapped allow entry is dropped and recorded, and an unmapped deny entry fails the object.
+| You have | Use |
+| --- | --- |
+| A host joined to a directory, with SSSD or winbind | `sidmapresolver.New`, which asks that service through [sidmap](https://github.com/bete7512/sidmap) |
+| A fixed list, or a test | `idmap.ParseTable`: one line per user or group |
+| A lookup of your own (LDAP, a database) | `idmap.Func` |
+| Several of these | `idmap.Chain` |
 
-## Cost
+```go
+host, err := sidmap.Detect() // the identity service of this host
+if err != nil {
+	return err
+}
+defer host.Close()
+ids := sidmapresolver.New(host)
+```
 
-By design, translation is cached per distinct ACL, keyed by the raw source bytes. Per file the library does one read, one lookup and one write; decoding, identity mapping and translation run once per distinct ACL.
+Someone nobody can map is handled the safe way: an entry that allows them something is left out and reported, and an entry that denies them something fails the file, because leaving that out would give access. [More on identities](docs/guide.md#identities).
 
-What the protocols themselves cost, per file:
+## How much is kept
 
-| Endpoint | Read | Write |
-| --- | --- | --- |
-| Local Linux file system | 1 system call, 2 for a directory | 1 system call, 2 for a directory |
-| NFSv4 kernel mount | 1 round trip | 1 round trip |
-| cifs kernel mount | 1 round trip on a file already open for reading | 3 round trips |
-| Direct SMB | 1 round trip per file, or per batch of files | 1 round trip |
-| Object store | none: the record arrives with the object | none: the record rides on the upload |
+Every result has a level, and you can require one:
 
-A record too large for inline object metadata is stored once per distinct ACL, which costs one extra request per distinct ACL, not per file.
+| Level | Meaning |
+| --- | --- |
+| `lossless` | The result is the source again: nothing had to be translated. |
+| `equivalent` | Everyone gets the same answer for every right both systems can express. |
+| `conservative` | Nobody gained anything, and somebody lost something. The report says who and what. |
+| `widened` | Somebody gained something. This happens only if you opt in, one named case at a time. |
 
-These counts are derived from the protocol specifications and the Linux kernel source. Nothing has been measured yet. No published benchmark that isolates the cost of ACL preservation was found, so the project will publish its own.
+What each pair reaches. Rows are the source, columns the destination:
 
-## Design rules
+| From \ To | POSIX ACL | NFSv4 ACL | Windows descriptor |
+| --- | --- | --- | --- |
+| **POSIX ACL** | lossless | equivalent ¹ | equivalent ¹ |
+| **NFSv4 ACL** | conservative ² | lossless | equivalent |
+| **Windows descriptor** | conservative ² | equivalent | lossless |
 
-The rules the implementation will follow.
+1. Conservative when group entries do not nest, say one gives read and execute and another read and write: POSIX judges a member of both by one entry, the other two add the entries up.
+2. Equivalent when the source says only what a POSIX ACL can say. Deny entries, rights beyond read, write and execute, and fine-grained inheritance are where it gets stricter.
 
-- **A library, not a mover.** No tree walk, no goroutines of its own, no object-store calls.
-- **Pure Go.** It builds with `CGO_ENABLED=0`. The packages that do no I/O import only the standard library.
-- **Never wider by default.** Anything that would widen access is a named opt-in.
-- **By file descriptor, never by path.** Applying metadata by path is a symlink race; rsync's CVE-2026-53799 was one ([NEWS](https://github.com/RsyncProject/rsync/blob/master/NEWS.md)).
-- **Translate once per distinct ACL.** Systems that store ACLs at scale de-duplicate them, on the expectation that most files share a few. `aclmap` caches translation the same way and counts the distinct ACLs of a tree during the scan.
-- **Say what was lost.** One report per distinct ACL, and a dry run that lists what a migration would lose before any data moves.
-- **Checked, not assumed.** Three small reference evaluators (POSIX, NFSv4, Windows) will test on generated ACLs that a translation is never wider than its source. Every decoder will be fuzzed.
+The guide has [the details and the choices](docs/guide.md#what-preserved-means), and [translation.md](docs/translation.md) has every rule.
 
-## Why this does not exist yet
+## What it costs
 
-As of December 2026, none of the copy, sync, migration and backup tools examined for this project translates an ACL from one model to another. Several say so themselves:
+- **Per file:** eight system calls and two small allocations. The file itself is never opened.
+- **Translation:** about a quarter of a microsecond for an ACL the plan has seen before, with no lock and no allocation, so workers do not wait for each other. A new ACL takes 1 to 33 microseconds, once.
+- **Measured:** 100,000 files with ACLs on ext4, on an 8-core laptop, took 23 µs per file with one worker and 3 µs per file with sixteen. The same system calls made by hand, with no translation and no checks, took 19 µs per file.
 
-- gnulib, the code behind GNU `cp`: "Of course, that won't address ACLs conversion (i.e. posix <-> nfs4) but we can't do it anyway, so for now, we don't care" ([qcopy-acl.c](https://github.com/coreutils/gnulib/blob/master/lib/qcopy-acl.c)).
-- rsync: "The source and destination systems must have compatible ACL entries for this option to work properly." ([rsync(1)](https://github.com/RsyncProject/rsync/blob/master/rsync.1.md))
-- libarchive: "An archive entry cannot contain both POSIX.1e and NFSv4 ACL entries." ([archive_entry_acl(3)](https://github.com/libarchive/libarchive/blob/master/libarchive/archive_entry_acl.3))
-- AWS DataSync, copying from SMB to NFS or object storage: "Windows-based metadata (such as ACLs) is not preserved." ([metadata handling](https://docs.aws.amazon.com/datasync/latest/userguide/metadata-copied.html))
-- Microsoft's comparison of migration tools has a "Protocol ACL remapping" row. It reads "No" for all six tools listed ([comparison](https://learn.microsoft.com/en-us/azure/storage/solution-integration/validated-partners/data-management/migration-tools-comparison)).
-- rclone: the request to copy file ACLs between servers has been open since December 2020 ([issue #4859](https://github.com/rclone/rclone/issues/4859)).
+Not measured yet: a network or parallel file system.
 
-The translation rules do exist, but only buried inside other systems. The Linux NFS server, Samba, illumos, Cygwin and the multiprotocol NAS products each implement some of them, and they do not agree with each other. None of that code can be embedded in a mover. In Go, no maintained pure-Go library was found for POSIX ACL or NFSv4 ACL values, and none that translates between the models.
+## How it is checked
 
-## Not in scope
+- **By decision, not by text.** For generated ACLs in every direction, the tests ask what the source lets each requester do and what the result lets them do, using reference access checks that share no code with the translator.
+- **Against the real thing.** Those reference checks were compared with the running Linux kernel and with Samba's access check. ACLs are written to real files and read back with `getfacl`.
+- **Case by case.** About a hundred translations are written out in full in [testdata/cases.md](testdata/cases.md), and the tests run every one.
+- **Hostile input.** Every decoder and parser is fuzzed, and so is the translator.
+- **By other eyes.** Independent reviews looked for ways to get a wider result, and faults were planted on purpose to see whether a test notices.
 
-- Enforcing file ACLs on an object store.
-- A mover, a scheduler or a tree walker.
-- macOS and FreeBSD native endpoints, and a user-space NFSv4 client. Not in the first releases.
+Not done yet: nothing has run against a live NFSv4 server, SMB server, Windows host or object store. [The full account](docs/guide.md#how-it-is-checked).
 
-## Roadmap
+## Packages
 
-- [x] Research and design: [architecture](docs/architecture.md), [translation rules](docs/translation.md)
-- [ ] **M0** Codecs for the three formats, the reference evaluators, fuzzing, first captures from live servers
-- [ ] **M1** Translation engine, destination profiles, loss reports, property tests
-- [ ] **M2** Identity mapping, with the `sidmap` adapter
-- [ ] **M3** Linux endpoints (local file systems, NFS and cifs mounts), the translation cache, benchmarks
-- [ ] **M4** Direct SMB and native Windows endpoints
-- [ ] **M5** Object-metadata carrier
-- [ ] **M6** Dry-run and audit modes, a small diagnostic command, documentation
+| Package | What it is for |
+| --- | --- |
+| `linuxfs` | Linux: a plan that carries permissions from path to path, and the same steps on open files |
+| `aclmap` | the translator: bytes in, bytes out, with a level and a report |
+| `objmeta` | an ACL as object metadata, for S3, Google Cloud Storage and Azure Blob |
+| `sidmapresolver`, `idmap` | who is who: from the identity service of the host, a table, or a function of yours |
+| `posixacl`, `nfs4acl`, `ntsd` | the three ACL formats as values, bytes and text. Each works by itself |
+| `examples` | working code to read and copy |
+| `aclmaptest` | reference access checks, for testing a translation |
 
-Planned requirements: Go 1.26 or later. Linux first, then Windows.
+Pure Go, no cgo, Go 1.26 or later. The one dependency outside the standard library is [sidmap](https://github.com/bete7512/sidmap), and only `sidmapresolver` imports it.
+
+## Limits
+
+- **Files are reached on Linux only.** On Windows, or over SMB and NFS without a mount, your program reads and writes the bytes with its own client.
+- **An NFSv4 server named as the wrong kind** can get a result wider than the source, and nothing on the client shows the mistake.
+- **A plan takes paths and needs `/proc`.** It follows no link at the end of a path; the directories above are yours to trust.
+- **Records in a bucket are not signed.** Whoever can write an object can write its metadata.
+
+[The full list](docs/guide.md#limits-to-know) is in the guide.
+
+## Not there yet
+
+- [ ] Tests against live NFSv4 and SMB servers, a Windows host and a real bucket. This is the largest gap
+- [ ] Ready-made readers and writers for Windows, and for SMB and NFS without a mount
+- [ ] The identity adapter against a live SSSD and a live winbind
+
+There is [more](docs/guide.md#not-there-yet) in the guide.
 
 ## Help wanted
 
-At this stage review is worth more than code.
+- **Try it against a live server**: an NFSv4 filer, a Samba or Windows share, a real bucket.
+- **Send real ACLs.** Raw values from real systems, with the access you expected, become test cases. [CONTRIBUTING.md](CONTRIBUTING.md) has the commands.
+- **Check the rules.** If you know how one of these systems treats ACLs, read [the translation rules](docs/translation.md) and say where they are wrong.
+- **Say what a migration lost.** A case where a tool dropped or changed permissions is a test case for the report.
 
-- **Check the rules.** If you know how one of these systems treats ACLs (the Linux NFS server, Samba, ZFS, ONTAP, OneFS, Windows), read the [translation rules](docs/translation.md) and say where they are wrong or incomplete.
-- **Send real ACLs.** Raw values from real systems, with the access you expected them to give, become test vectors. [CONTRIBUTING.md](CONTRIBUTING.md) has the commands.
-- **Say what a migration lost.** A case where a tool dropped or changed permissions is a test case for the loss report.
-- **Question the design.** The [open questions](docs/architecture.md#open-questions) list what is not decided.
+Open an issue for any of these. More to read: the [guide](docs/guide.md), the [translation rules](docs/translation.md) and the [design](docs/architecture.md).
 
-Open an issue for any of these.
+## License
 
-## Status
-
-Design stage, no library code yet. The design rests on protocol specifications, the source of the reference implementations (the Linux NFS server and SMB client, Samba, illumos, Cygwin) and vendor documentation.
-
-Two things have been checked so far:
-
-- **The POSIX ACL attribute layout**, against values read from ext4 on Linux 6.8.
-- **The Linux NFS server's two mapping routines.** A transcription of them was compared, decision by decision, with plain POSIX and NFSv4 access checks over every small ACL: files only, the read, write, append and execute rights, no inheritance. About 60 million NFSv4 ACLs of up to four entries never gave a POSIX ACL that granted more than its source. About 3.4 million POSIX ACLs, with up to two named users and two named groups, gave an NFSv4 ACL that never granted less, and granted more only in the one exception named above. The transcription is not in this repository; the project's own evaluators and enumeration tests are milestones M0 and M1.
-
-Nothing has been run against a live Windows, Samba, NFS or NAS server yet.
+MIT. See [LICENSE](LICENSE).

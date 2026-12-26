@@ -1,6 +1,8 @@
 # Contributing
 
-`aclmap` is at the design stage. There is no library code to patch yet, so the most useful help is review and real data.
+`aclmap` is young. The translator and its tests exist, but nothing has met a live NFSv4 or SMB server yet, so the most useful help is still review and real data.
+
+To see how the library is called, start with [examples/](examples): a tree copy, a round trip through a bucket, and ACLs a program read itself.
 
 ## Review the design
 
@@ -71,4 +73,27 @@ If a copy, sync or migration tool dropped or changed permissions between two sys
 
 ## Code
 
-The first code will be the three codecs and the reference evaluators, milestone M0 in the [roadmap](README.md#roadmap). If you would like to work on one of them, open an issue first, so that the shapes described in the architecture document can be agreed before code is written.
+Go 1.26 or later. The module has one dependency, [sidmap](https://github.com/bete7512/sidmap), which `go` fetches by itself and which has none of its own.
+
+```sh
+go vet ./...
+go test ./...            # a minute or two
+go test -race ./...      # a few minutes
+ACLMAP_FULL=1 go test -timeout 60m .   # the long version of the generated tests
+```
+
+The long version takes ten minutes or more on a 16-thread machine, which is past the default time limit of `go test`; hence the `-timeout`.
+
+Some tests use what the machine has and skip when it is missing: `getfacl`, a file system with POSIX ACLs under the temporary directory, and Samba's Python bindings (`python3-samba`) for the comparison with Samba.
+
+One test compares the POSIX access check with the decisions of the running Linux kernel. It has to act as several users, so it runs only as root, and a throwaway container is the place for that:
+
+```sh
+CGO_ENABLED=0 go test -c -o /tmp/aclmaptest.test ./aclmaptest
+docker run --rm --network none -v /tmp/aclmaptest.test:/aclmaptest.test:ro --tmpfs /tmp:exec \
+    debian:12 /aclmaptest.test -test.run Kernel -test.v
+```
+
+A change to a translation rule comes with a case in [testdata/cases.md](testdata/cases.md), which the tests run, and must keep the generated tests passing: they check that no result gives any requester more than its source did. A case names its two ends the way the library prints them: `posix`, `nfs4`, `nfs4.1`, `linux-nfs-server`, `smb`.
+
+The documents are checked against the code. A name such as `aclmap.New` or `Result.Mode` in the README or under `docs/` has to exist, or `go test` fails, so a change to the API comes with a change to the text. Before a larger change, such as a new endpoint or one of the items the [README](README.md#not-there-yet) lists as missing, open an issue first so that its shape can be agreed.
